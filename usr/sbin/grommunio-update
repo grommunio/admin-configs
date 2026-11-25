@@ -322,6 +322,19 @@ keycloak_cleanup_artifacts() {
 	done
 }
 
+# Leap 16.0 ships only /usr/bin/certbot-3.XY; grommunio-certbot-renew needs certbot.
+ensure_certbot_link() {
+	local cand
+	[ -e /usr/bin/certbot ] && return 0
+	cand=$(find /usr/bin -maxdepth 1 -name 'certbot-3.*' -perm -u+x 2>/dev/null | grep -E '/certbot-3\.[0-9]+$' | sort -V | tail -n1)
+	if [ -n "${cand}" ]; then
+		ln -sfn "${cand##*/}" /usr/bin/certbot
+		echo -e "\n${BLUE}▶${TXTRST} Linked /usr/bin/certbot -> ${cand##*/}"
+	elif [[ "$(systemctl is-enabled grommunio-certbot-renew.timer 2>/dev/null)" == "enabled" ]]; then
+		echo -e "\n${YELLOW}▶ Warning:${TXTRST} certbot is not installed, Let's Encrypt renewal (grommunio-certbot-renew.timer) cannot run; install python3-certbot or switch to acme.sh."
+	fi
+}
+
 # After a major distribution upgrade, grommunio-web's per-user sqlite search
 # index uses a new format; drop it so it is rebuilt on next access.
 reset_grommunio_web_index() {
@@ -516,6 +529,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 			mv /etc/pam.d/smtp.rpmsave /etc/pam.d/smtp
 		fi
 		keycloak_cleanup_artifacts
+		ensure_certbot_link
 		disable_apparmor_selinux
 		# A major distribution upgrade brings a new grommunio-web index format.
 		if [[ -n "${MIGRATED_TO:-}" ]]; then
