@@ -103,3 +103,10 @@ if [ -n "$(postconf -nh disable_dns_lookups 2>/dev/null)" ]; then
 	postconf -X disable_dns_lookups
 fi
 
+# old master.cf files still use fifo for pickup/qmgr
+if grep -qE '^(pickup|qmgr)[[:space:]]+fifo[[:space:]]' /etc/postfix/master.cf; then
+	sed -i -E 's/^((pickup|qmgr)[[:space:]]+)fifo([[:space:]])/\1unix\3/' /etc/postfix/master.cf
+	if [[ "$(systemctl is-active postfix)" == "active" ]]; then
+		postfix reload >/dev/null 2>&1
+	fi
+fi
