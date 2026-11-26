@@ -258,6 +258,7 @@ opensuse_leap_dist_upgrade() {
 
 	rm -rf "${repo_backup}"
 	FORCE_REBOOT=1
+	MIGRATED_FROM="${VERSION_ID}"
 	MIGRATED_TO="${target}"
 	return 0
 }
@@ -267,11 +268,13 @@ opensuse_leap_dist_upgrade() {
 print_post_migration_notes() {
 	echo -e "\n${YELLOW}▶ openSUSE Leap ${MIGRATED_TO} migration finished - manual follow-up may be required:${TXTRST}"
 	echo -e "  - A reboot is required to activate the new kernel (done automatically unless --noreboot was given)."
-	echo -e "  - Postfix: replace deprecated smtp[d]_use_tls with smtp[d]_tls_security_level=may in /etc/postfix/main.cf, replace 'fifo' with 'unix' in /etc/postfix/master.cf, then run 'postfix check'."
-	echo -e "  - Third-party repositories were disabled for the upgrade; re-enable and re-point them to ${MIGRATED_TO} if still needed ('zypper lr', 'zypper mr -e <repo>')."
-	echo -e "  - SSH root password login: if needed, remove openssh-server-config-disallow-rootlogin or add PermitRootLogin yes under /etc/ssh/sshd_config.d/."
-	echo -e "  - plymouth no longer works: 'systemctl mask plymouth-start.service plymouth-quit.service plymouth-quit-wait.service' and drop 'quiet splash' from /etc/default/grub."
-	echo -e "  - Certbot is gone on 16.0: switch to acme.sh (or symlink certbot-3.13)."
+	if [[ ${NOPOSTFIX} -eq 1 ]]; then
+		echo -e "  - Postfix: run 'grommunio-postfix' to migrate obsolete main.cf/master.cf settings (skipped by --nopostfix)."
+	fi
+	if [ "${MIGRATED_FROM%%.*}" -lt 16 ] && [ "${MIGRATED_TO%%.*}" -ge 16 ]; then
+		echo -e "  - SSH root password login: if needed, remove openssh-server-config-disallow-rootlogin or add PermitRootLogin yes under /etc/ssh/sshd_config.d/."
+	fi
+	echo -e "  - Third-party repositories without ${MIGRATED_TO} content were disabled for the upgrade; re-enable and re-point them if still needed ('zypper lr', 'zypper mr -e <repo>')."
 	echo -e "  - Review leftover *.rpmnew / *.rpmsave files and re-apply your PHP-FPM pool changes under /etc/php8/fpm/php-fpm.d/."
 	echo -e "  - Full step-by-step recipe: https://community.grommunio.com/d/2617"
 }
