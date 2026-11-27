@@ -362,6 +362,29 @@ ensure_certbot_link() {
 	fi
 }
 
+# Leap 16.1 moved the fetchmail log into /var/log/fetchmail/; migrate old installs.
+migrate_fetchmail_log() {
+	local tmpf=/usr/lib/tmpfiles.d/fetchmail.conf sysc=/etc/sysconfig/fetchmail old
+	[ -f "${tmpf}" ] && grep -qE '^d[[:space:]]+/var/log/fetchmail[[:space:]]' "${tmpf}" || return 0
+	if [ -f /var/log/fetchmail ] && [ ! -L /var/log/fetchmail ]; then
+		echo -e "\n${BLUE}▶${TXTRST} Migrating fetchmail log to /var/log/fetchmail/fetchmail"
+		old=$(mktemp /var/log/fetchmail.XXXXXX) || return 0
+		mv -f /var/log/fetchmail "${old}"
+		systemd-tmpfiles --create "${tmpf}" >/dev/null 2>&1
+		if [ -f /var/log/fetchmail/fetchmail ]; then
+			cat "${old}" >> /var/log/fetchmail/fetchmail && rm -f "${old}"
+		else
+			rmdir /var/log/fetchmail 2>/dev/null
+			mv -f "${old}" /var/log/fetchmail
+			return 0
+		fi
+	fi
+	if [ -d /var/log/fetchmail ] && [ -f "${sysc}" ] && grep -q '^FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail"$' "${sysc}"; then
+		sed -i 's#^FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail"$#FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail/fetchmail"#' "${sysc}"
+		systemctl try-restart fetchmail >/dev/null 2>&1
+	fi
+}
+
 # After a major distribution upgrade, grommunio-web's per-user sqlite search
 # index uses a new format; drop it so it is rebuilt on next access.
 reset_grommunio_web_index() {
@@ -557,6 +580,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 		fi
 		keycloak_cleanup_artifacts
 		ensure_certbot_link
+		migrate_fetchmail_log
 		disable_apparmor_selinux
 		# A major distribution upgrade brings a new grommunio-web index format.
 		if [[ -n "${MIGRATED_TO:-}" ]]; then
