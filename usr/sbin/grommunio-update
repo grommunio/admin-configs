@@ -558,7 +558,7 @@ fi
 
 if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 	if [ "${PKG_MANAGER}" == "zypper" ]; then
-		echo -ne "\n${BLUE}▶${TXTRST} Running post-update/upgrade checks"
+		echo -e "\n${BLUE}▶${TXTRST} Running post-update/upgrade checks"
 		systemctl daemon-reload
 		# grommunio uses an instanced redis service for caching (grommunio still
 		# requires redis on Leap 16.0, not valkey); make sure it is enabled and up.
