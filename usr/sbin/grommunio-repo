@@ -41,10 +41,10 @@ fi
 
 if [[ -n "${CREDENTIALS}" ]]; then
 	echo -en "Credentials = ${GREEN}$(echo "${CREDENTIALS}" | awk -F ':' '{ print $1 }')"
+	echo -en "${TXTRST}:"
+	echo -en "${RED}$(echo "${CREDENTIALS}" | awk -F ':' '{ print $2 }'|sed 's#^\(....\).*$#\1...#')"
+	echo -e "${TXTRST}."
 fi
-echo -en "${TXTRST}:"
-echo -en "${RED}$(echo "${CREDENTIALS}" | awk -F ':' '{ print $2 }'|sed 's#^\(....\).*$#\1...#')"
-echo -e "${TXTRST}."
 if [[ -n "${CREDENTIALS}" ]]; then
 	echo "${CREDENTIALS}" > /etc/grommunio-admin-common/license/credentials.txt
 	chown grommunio:grommunio /etc/grommunio-admin-common/license/credentials.txt
@@ -139,5 +139,5 @@ elif [ "$(which zypper 2>/dev/null)" ] && ! zypper lr -d | grep "$REPO_URL" 1>/d
 elif ! grep -R --include '*.list' "${REPO_URL}" /etc/apt/ 2>/dev/null && [ "${PKG_MANAGER}" == "apt" ]; then
 	add_grommunio_repo ${PKG_MANAGER}
 else
-        echo "${RED}No correct package manager found.${TXTRST}"
+	echo -e "${GREEN}Repository already configured.${TXTRST}"
 fi

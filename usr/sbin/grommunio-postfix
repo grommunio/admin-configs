@@ -65,3 +65,48 @@ EOF
 postconf -e recipient_bcc_maps="mysql:/etc/postfix/grommunio-bcc-forwards.cf"
 
 fi
+
+# replace obsolete TLS/DNS parameters (Postfix 3.11 warns) by equivalents
+migrate_obsolete_tls() {
+	local p="$1" level use enforce
+	use=$(postconf -nh "${p}_use_tls" 2>/dev/null)
+	enforce=$(postconf -nh "${p}_enforce_tls" 2>/dev/null)
+	[ -z "${use}${enforce}" ] && return 0
+	level=$(postconf -nh "${p}_tls_security_level" 2>/dev/null)
+	if [ -z "${level}" ]; then
+		if [ "${enforce,,}" = "yes" ]; then
+			level=encrypt
+			# client enforce_tls also verified the peer name
+			if [ "${p}" != "smtpd" ] && [ "$(postconf -h "${p}_tls_enforce_peername" 2>/dev/null)" != "no" ]; then
+				level=verify
+			fi
+		elif [ "${use,,}" = "yes" ]; then
+			level=may
+		else
+			level=none
+		fi
+		postconf -e "${p}_tls_security_level=${level}"
+	fi
+	postconf -X "${p}_use_tls" "${p}_enforce_tls"
+	[ "${p}" != "smtpd" ] && postconf -X "${p}_tls_enforce_peername"
+}
+
+migrate_obsolete_tls smtpd
+migrate_obsolete_tls smtp
+migrate_obsolete_tls lmtp
+
+if [ -n "$(postconf -nh disable_dns_lookups 2>/dev/null)" ]; then
+	if [ "$(postconf -nh disable_dns_lookups 2>/dev/null)" = "yes" ]; then
+		[ -z "$(postconf -nh smtp_dns_support_level 2>/dev/null)" ] && postconf -e smtp_dns_support_level=disabled
+		[ -z "$(postconf -nh lmtp_dns_support_level 2>/dev/null)" ] && postconf -e lmtp_dns_support_level=disabled
+	fi
+	postconf -X disable_dns_lookups
+fi
+
+# old master.cf files still use fifo for pickup/qmgr
+if grep -qE '^(pickup|qmgr)[[:space:]]+fifo[[:space:]]' /etc/postfix/master.cf; then
+	sed -i -E 's/^((pickup|qmgr)[[:space:]]+)fifo([[:space:]])/\1unix\3/' /etc/postfix/master.cf
+	if [[ "$(systemctl is-active postfix)" == "active" ]]; then
+		postfix reload >/dev/null 2>&1
+	fi
+fi

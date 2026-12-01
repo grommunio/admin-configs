@@ -124,15 +124,31 @@ opensuse_in_version_dup() {
 # URL has no content. openSUSE Leap 16.0 dropped the dedicated update/sle/
 # backports repositories, so without this a single unreachable repo would block
 # the dist-upgrade. Repos that do have target content (oss, grommunio, ...) stay.
+# Never disable a grommunio repo: Leap ships ancient grommunio packages that
+# the vendor-change dup would switch to.
 disable_unreachable_repos() {
-	local target="$1" alias
-	while read -r alias; do
+	local target="$1" alias uri
+	while IFS='|' read -r alias uri; do
 		[ -z "$alias" ] && continue
 		if ! zypper -n --releasever "$target" --gpg-auto-import-keys refresh "$alias" >/dev/null 2>&1; then
+			case "$uri" in
+				*grommunio.com*)
+					echo -e "  ${RED}grommunio repository ${alias} cannot be refreshed for ${target}${TXTRST}"
+					return 1
+					;;
+			esac
 			echo -e "  ${YELLOW}disabling repository without ${target} content:${TXTRST} ${alias}"
 			zypper -n modifyrepo -d "$alias" >/dev/null 2>&1
 		fi
-	done < <(zypper lr -E 2>/dev/null | awk -F'|' '$1 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ {gsub(/^[ \t]+|[ \t]+$/,"",$2); print $2}')
+	done < <(zypper lr -E -u 2>/dev/null | awk -F'|' '$1 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ {gsub(/^[ \t]+|[ \t]+$/,"",$2); gsub(/^[ \t]+|[ \t]+$/,"",$7); print $2"|"$7}')
+}
+
+# Without a target grommunio-release, the dup replaces it with Leap*-release
+# and the appliance loses its branding.
+target_has_grommunio_release() {
+	rpm -q grommunio-release >/dev/null 2>&1 || return 0
+	zypper -n --releasever "$1" -x search -s --match-exact -t package grommunio-release 2>/dev/null \
+		| grep '<solvable ' | grep -vq 'repository="(System Packages)"'
 }
 
 # "upgrade" on openSUSE Leap: migrate to the next distribution release if one is
@@ -231,7 +247,15 @@ opensuse_leap_dist_upgrade() {
 	ver_re="${VERSION_ID//./\\.}"
 	sed -i "s/${ver_re}/${target}/g" /etc/zypp/repos.d/*.repo
 	# Disable repos the target no longer ships (16.0 dropped update/sle/backports).
-	disable_unreachable_repos "${target}"
+	if ! disable_unreachable_repos "${target}" || ! target_has_grommunio_release "${target}"; then
+		rm -f /etc/zypp/repos.d/*.repo
+		cp -a "${repo_backup}/." /etc/zypp/repos.d/
+		rm -rf "${repo_backup}"
+		echo -e "${RED}▶ Migration skipped.${TXTRST} grommunio packages for openSUSE Leap ${target} are not (yet) complete for this system."
+		echo -e "${YELLOW}▶${TXTRST} Keeping ${VERSION_ID} and updating packages only; retry the upgrade later."
+		opensuse_in_version_dup
+		return $?
+	fi
 
 	# Stop postfix so mail is not lost or corrupted while binaries are replaced.
 	if [[ "$(systemctl is-active postfix)" == "active" ]]; then
@@ -258,6 +282,7 @@ opensuse_leap_dist_upgrade() {
 
 	rm -rf "${repo_backup}"
 	FORCE_REBOOT=1
+	MIGRATED_FROM="${VERSION_ID}"
 	MIGRATED_TO="${target}"
 	return 0
 }
@@ -267,11 +292,13 @@ opensuse_leap_dist_upgrade() {
 print_post_migration_notes() {
 	echo -e "\n${YELLOW}▶ openSUSE Leap ${MIGRATED_TO} migration finished - manual follow-up may be required:${TXTRST}"
 	echo -e "  - A reboot is required to activate the new kernel (done automatically unless --noreboot was given)."
-	echo -e "  - Postfix: replace deprecated smtp[d]_use_tls with smtp[d]_tls_security_level=may in /etc/postfix/main.cf, replace 'fifo' with 'unix' in /etc/postfix/master.cf, then run 'postfix check'."
-	echo -e "  - Third-party repositories were disabled for the upgrade; re-enable and re-point them to ${MIGRATED_TO} if still needed ('zypper lr', 'zypper mr -e <repo>')."
-	echo -e "  - SSH root password login: if needed, remove openssh-server-config-disallow-rootlogin or add PermitRootLogin yes under /etc/ssh/sshd_config.d/."
-	echo -e "  - plymouth no longer works: 'systemctl mask plymouth-start.service plymouth-quit.service plymouth-quit-wait.service' and drop 'quiet splash' from /etc/default/grub."
-	echo -e "  - Certbot is gone on 16.0: switch to acme.sh (or symlink certbot-3.13)."
+	if [[ ${NOPOSTFIX} -eq 1 ]]; then
+		echo -e "  - Postfix: run 'grommunio-postfix' to migrate obsolete main.cf/master.cf settings (skipped by --nopostfix)."
+	fi
+	if [ "${MIGRATED_FROM%%.*}" -lt 16 ] && [ "${MIGRATED_TO%%.*}" -ge 16 ]; then
+		echo -e "  - SSH root password login: if needed, remove openssh-server-config-disallow-rootlogin or add PermitRootLogin yes under /etc/ssh/sshd_config.d/."
+	fi
+	echo -e "  - Third-party repositories without ${MIGRATED_TO} content were disabled for the upgrade; re-enable and re-point them if still needed ('zypper lr', 'zypper mr -e <repo>')."
 	echo -e "  - Review leftover *.rpmnew / *.rpmsave files and re-apply your PHP-FPM pool changes under /etc/php8/fpm/php-fpm.d/."
 	echo -e "  - Full step-by-step recipe: https://community.grommunio.com/d/2617"
 }
@@ -320,6 +347,42 @@ keycloak_cleanup_artifacts() {
 	for f in '/opt/grommunio-keycloak/conf;'*; do
 		{ [ -e "$f" ] || [ -L "$f" ]; } && rm -f "$f"
 	done
+}
+
+# Leap 16.0 ships only /usr/bin/certbot-3.XY; grommunio-certbot-renew needs certbot.
+ensure_certbot_link() {
+	local cand
+	[ -e /usr/bin/certbot ] && return 0
+	cand=$(find /usr/bin -maxdepth 1 -name 'certbot-3.*' -perm -u+x 2>/dev/null | grep -E '/certbot-3\.[0-9]+$' | sort -V | tail -n1)
+	if [ -n "${cand}" ]; then
+		ln -sfn "${cand##*/}" /usr/bin/certbot
+		echo -e "\n${BLUE}▶${TXTRST} Linked /usr/bin/certbot -> ${cand##*/}"
+	elif [[ "$(systemctl is-enabled grommunio-certbot-renew.timer 2>/dev/null)" == "enabled" ]]; then
+		echo -e "\n${YELLOW}▶ Warning:${TXTRST} certbot is not installed, Let's Encrypt renewal (grommunio-certbot-renew.timer) cannot run; install python3-certbot or switch to acme.sh."
+	fi
+}
+
+# Leap 16.1 moved the fetchmail log into /var/log/fetchmail/; migrate old installs.
+migrate_fetchmail_log() {
+	local tmpf=/usr/lib/tmpfiles.d/fetchmail.conf sysc=/etc/sysconfig/fetchmail old
+	[ -f "${tmpf}" ] && grep -qE '^d[[:space:]]+/var/log/fetchmail[[:space:]]' "${tmpf}" || return 0
+	if [ -f /var/log/fetchmail ] && [ ! -L /var/log/fetchmail ]; then
+		echo -e "\n${BLUE}▶${TXTRST} Migrating fetchmail log to /var/log/fetchmail/fetchmail"
+		old=$(mktemp /var/log/fetchmail.XXXXXX) || return 0
+		mv -f /var/log/fetchmail "${old}"
+		systemd-tmpfiles --create "${tmpf}" >/dev/null 2>&1
+		if [ -f /var/log/fetchmail/fetchmail ]; then
+			cat "${old}" >> /var/log/fetchmail/fetchmail && rm -f "${old}"
+		else
+			rmdir /var/log/fetchmail 2>/dev/null
+			mv -f "${old}" /var/log/fetchmail
+			return 0
+		fi
+	fi
+	if [ -d /var/log/fetchmail ] && [ -f "${sysc}" ] && grep -q '^FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail"$' "${sysc}"; then
+		sed -i 's#^FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail"$#FETCHMAIL_DEFAULT_LOGFILE="/var/log/fetchmail/fetchmail"#' "${sysc}"
+		systemctl try-restart fetchmail >/dev/null 2>&1
+	fi
 }
 
 # After a major distribution upgrade, grommunio-web's per-user sqlite search
@@ -495,7 +558,7 @@ fi
 
 if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 	if [ "${PKG_MANAGER}" == "zypper" ]; then
-		echo -ne "\n${BLUE}▶${TXTRST} Running post-update/upgrade checks"
+		echo -e "\n${BLUE}▶${TXTRST} Running post-update/upgrade checks"
 		systemctl daemon-reload
 		# grommunio uses an instanced redis service for caching (grommunio still
 		# requires redis on Leap 16.0, not valkey); make sure it is enabled and up.
@@ -516,6 +579,8 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 			mv /etc/pam.d/smtp.rpmsave /etc/pam.d/smtp
 		fi
 		keycloak_cleanup_artifacts
+		ensure_certbot_link
+		migrate_fetchmail_log
 		disable_apparmor_selinux
 		# A major distribution upgrade brings a new grommunio-web index format.
 		if [[ -n "${MIGRATED_TO:-}" ]]; then
