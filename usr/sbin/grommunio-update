@@ -395,6 +395,47 @@ reset_grommunio_web_index() {
 	fi
 }
 
+# gromox.cfg:istore_standalone bit 0x1 set (default 3)?
+gromox_istore_standalone() {
+	local v=""
+	[ -r /etc/gromox/gromox.cfg ] && \
+		v=$(sed -n -E 's/^[[:space:]]*istore_standalone[[:space:]]*=[[:space:]]*//p' /etc/gromox/gromox.cfg | tail -n1)
+	v="${v//[[:space:]]/}"
+	if [[ "${v}" =~ ^0[xX][0-9a-fA-F]+$ ]]; then
+		:
+	elif [[ "${v}" =~ ^[0-9]+$ ]]; then
+		v="10#${v}"
+	else
+		v=3
+	fi
+	(( (v) & 1 ))
+}
+
+# Enable/start gromox-istore if standalone; run after gromox-http restarted.
+ensure_gromox_istore() {
+	systemctl cat gromox-istore.service >/dev/null 2>&1 || return 0
+	if ! gromox_istore_standalone; then
+		if [[ "$(systemctl is-enabled gromox-istore 2>/dev/null)" == "enabled" ]]; then
+			systemctl disable --now gromox-istore >/dev/null 2>&1
+		fi
+		return 0
+	fi
+	[[ "$(systemctl is-enabled gromox-http 2>/dev/null)" == "enabled" ]] || return 0
+	if [[ "$(systemctl is-enabled gromox-istore 2>/dev/null)" != "enabled" ]]; then
+		echo -e "\n${BLUE}▶${TXTRST} Enabling gromox-istore (gromox.cfg:istore_standalone)"
+		systemctl enable gromox-istore >/dev/null 2>&1
+	fi
+	if [[ "$(systemctl is-active gromox-istore)" != "active" ]]; then
+		systemctl restart gromox-istore
+		sleep 2
+		if [[ "$(systemctl is-active gromox-istore)" != "active" ]]; then
+			echo -e "\n${RED}▶ Warning:${TXTRST} gromox-istore is not running, mailboxes are unreachable; check 'journalctl -u gromox-istore'."
+			return 1
+		fi
+	fi
+	return 0
+}
+
 # When triggered from a service (the admin web UI runs us inside the
 # grommunio-admin-api cgroup via sudo), a dist-upgrade that restarts that
 # service would otherwise kill this script mid-run. Re-exec into a transient
@@ -588,8 +629,9 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 		fi
 	fi
 	if [[ "$(/usr/sbin/gromox-dbop -U | wc -l)" != "1" ]]; then
-		systemctl try-restart gromox-http gromox-zcore grommunio-admin-api
+		systemctl try-restart gromox-http gromox-istore gromox-zcore grommunio-admin-api
 	fi
+	ensure_gromox_istore
 	if [[ "$(systemctl is-active postfix)" != "active" ]]; then
 		postconf -e smtpd_discard_ehlo_keywords=chunking
 	fi
