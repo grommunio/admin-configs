@@ -515,6 +515,26 @@ upgrade_store_schemas() {
 	fi
 }
 
+# Installed gromox package version, empty if not installed.
+gromox_pkg_version() {
+	if command -v rpm >/dev/null 2>&1 && rpm -q gromox >/dev/null 2>&1; then
+		rpm -q --qf '%{VERSION}-%{RELEASE}' gromox
+	elif command -v dpkg-query >/dev/null 2>&1; then
+		dpkg-query -W -f '${Version}' gromox 2>/dev/null
+	fi
+}
+
+# Services of other packages loading gromox libraries (pam_gromox, php-mapi).
+restart_gromox_consumers() {
+	local svc
+	while read -r svc _; do
+		echo -ne "\n## Restarting service ${svc} after gromox update: "
+		systemctl restart "${svc}"
+		echo -ne "... done"
+	done < <(systemctl list-units --type=service --state=active --no-legend --plain \
+		saslauthd.service postfix.service 'php*-fpm.service' grommunio-keycloak.service)
+}
+
 # When triggered from a service (the admin web UI runs us inside the
 # grommunio-admin-api cgroup via sudo), a dist-upgrade that restarts that
 # service would otherwise kill this script mid-run. Re-exec into a transient
@@ -659,6 +679,7 @@ if [ "${PKG_MANAGER}" == "zypper" ] && [[ ${OPERATION} != "check" ]]; then
 fi
 if [[ ${OPERATION} != "check" ]]; then
 	store_schema_snapshot
+	GROMOX_VER_BEFORE=$(gromox_pkg_version)
 fi
 eval "${UPDATE_CMD}"
 
@@ -713,6 +734,9 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 	ensure_mysql_max_connections
 	if [[ "$(/usr/sbin/gromox-dbop -U | wc -l)" != "1" ]]; then
 		systemctl try-restart gromox-http gromox-istore gromox-zcore grommunio-admin-api
+	fi
+	if [[ "$(gromox_pkg_version)" != "${GROMOX_VER_BEFORE}" ]]; then
+		restart_gromox_consumers
 	fi
 	if ensure_gromox_istore; then
 		upgrade_store_schemas
