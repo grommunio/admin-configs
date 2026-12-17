@@ -395,9 +395,9 @@ reset_grommunio_web_index() {
 	fi
 }
 
-# gromox.cfg:istore_standalone bit 0x1 set (default 3)?
+# gromox.cfg:istore_standalone flag $1 (0x1) set (default 3)?
 gromox_istore_standalone() {
-	local v=""
+	local v="" mask="${1:-1}"
 	[ -r /etc/gromox/gromox.cfg ] && \
 		v=$(sed -n -E 's/^[[:space:]]*istore_standalone[[:space:]]*=[[:space:]]*//p' /etc/gromox/gromox.cfg | tail -n1)
 	v="${v//[[:space:]]/}"
@@ -408,7 +408,52 @@ gromox_istore_standalone() {
 	else
 		v=3
 	fi
-	(( (v) & 1 ))
+	(( (v) & (mask) ))
+}
+
+# istore_standalone 0x2 runs a worker with up to 2 SQL connections per store;
+# size max_connections of a local SQL server unless the admin set it.
+MYSQL_CONN_CNF="grommunio-max-connections.cnf"
+
+ensure_mysql_max_connections() {
+	local d dir="" cnf host sql cur mb target
+	[ -x /usr/sbin/gromox-mbop ] && gromox_istore_standalone 2 || return 0
+	host=$(sed -n -E 's/^[[:space:]]*mysql_host[[:space:]]*=[[:space:]]*//p' /etc/gromox/mysql_adaptor.cfg 2>/dev/null | tail -n1)
+	case "${host//[[:space:]]/}" in ""|localhost|127.0.0.1|::1) ;; *) return 0 ;; esac
+	for d in /etc/my.cnf.d /etc/mysql/mariadb.conf.d /etc/mysql/mysql.conf.d /etc/mysql/conf.d; do
+		[ -d "${d}" ] && { dir="${d}"; break; }
+	done
+	[ -n "${dir}" ] || return 0
+	cnf="${dir}/${MYSQL_CONN_CNF}"
+	# Set by the admin: drop ours.
+	if grep -rqsiE --include='*.cnf' --exclude="${MYSQL_CONN_CNF}" \
+		'^[[:space:]]*(loose[-_])?max[-_]connections[[:space:]]*=' /etc/my.cnf /etc/my.cnf.d /etc/mysql; then
+		if [ -f "${cnf}" ]; then
+			echo -e "\n${BLUE}▶${TXTRST} max_connections is configured elsewhere, removing ${cnf}"
+			rm -f "${cnf}"
+		fi
+		return 0
+	fi
+	sql=$(command -v mariadb || command -v mysql)
+	[ -n "${sql}" ] && cur=$("${sql}" -NBe 'SELECT @@GLOBAL.max_connections' 2>/dev/null)
+	[[ "${cur}" =~ ^[0-9]+$ ]] || cur=""
+	# Not the default and not ours: set otherwise.
+	[ ! -f "${cnf}" ] && [ -n "${cur}" ] && [ "${cur}" -ne 151 ] && return 0
+	mb=$(/usr/sbin/gromox-mbop foreach.mb echo-username 2>/dev/null | wc -l)
+	[ "${mb}" -gt 0 ] || return 0
+	# 2 per mailbox + 151 for postfix, files etc., +25%, next 100.
+	target=$(( ((2 * mb + 151) * 5 / 4 + 99) / 100 * 100 ))
+	if ! grep -qsE "^max_connections = ${target}\$" "${cnf}"; then
+		echo -e "\n${BLUE}▶${TXTRST} Setting SQL max_connections to ${target} for ${mb} mailboxes (${cnf})"
+		printf '%s\n' \
+			"# Managed by grommunio-update; set max_connections elsewhere to override." \
+			"[mysqld]" "max_connections = ${target}" > "${cnf}"
+		[ -n "${cur}" ] || echo -e "${YELLOW}▶${TXTRST} It applies after the next restart of the SQL server."
+	fi
+	if [ -n "${cur}" ] && [ "${cur}" -lt "${target}" ] && \
+		! "${sql}" -e "SET GLOBAL max_connections = ${target}" 2>/dev/null; then
+		echo -e "\n${YELLOW}▶${TXTRST} SQL max_connections ${target} applies after the next restart of the SQL server."
+	fi
 }
 
 # Enable/start gromox-istore if standalone; run after gromox-http restarted.
@@ -665,6 +710,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 			reset_grommunio_web_index
 		fi
 	fi
+	ensure_mysql_max_connections
 	if [[ "$(/usr/sbin/gromox-dbop -U | wc -l)" != "1" ]]; then
 		systemctl try-restart gromox-http gromox-istore gromox-zcore grommunio-admin-api
 	fi
