@@ -387,6 +387,29 @@ restart_service() {
 	echo -ne "... done"
 }
 
+# Image left incomplete by an interrupted rebuild: reinstall the package.
+keycloak_repair_image() {
+	local q=/opt/grommunio-keycloak/lib/quarkus
+	[ -d "${q}" ] && [ ! -e "${q}/quarkus-application.dat" ] || return 0
+	# Also absent during a rebuild.
+	case "$(systemctl is-active grommunio-keycloak.service 2>/dev/null)" in
+		active|activating) return 0 ;;
+	esac
+	echo -e "\n${BLUE}▶${TXTRST} Reinstalling grommunio-keycloak (incomplete image)"
+	case "${PKG_MANAGER}" in
+		zypper) zypper -n in -f grommunio-keycloak ;;
+		apt) apt-get install -y --reinstall grommunio-keycloak ;;
+		yum) yum reinstall -y grommunio-keycloak ;;
+	esac
+	if [ ! -e "${q}/quarkus-application.dat" ]; then
+		echo -e "\n${RED}▶ Warning:${TXTRST} grommunio-keycloak image not restored, reinstall the package."
+		return 1
+	fi
+	if [[ "$(systemctl is-enabled grommunio-keycloak.service 2>/dev/null)" == "enabled" ]]; then
+		systemctl restart grommunio-keycloak.service
+	fi
+}
+
 # Leap 16.0 ships only /usr/bin/certbot-3.XY; grommunio-certbot-renew needs certbot.
 ensure_certbot_link() {
 	local cand
@@ -767,6 +790,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 			reset_grommunio_web_index
 		fi
 	fi
+	keycloak_repair_image
 	ensure_mysql_max_connections
 	if [[ "$(/usr/sbin/gromox-dbop -U | wc -l)" != "1" ]]; then
 		systemctl try-restart gromox-http gromox-istore gromox-zcore grommunio-admin-api
