@@ -15,6 +15,7 @@ show_help() {
 }
 
 make_reboot() {
+	keycloak_wait_started
 	echo -e "\n${RED}▶ Reboot initiated.${TXTRST} System is rebooted in 5 seconds."
 	sleep 5
 	/sbin/shutdown -r now
@@ -349,6 +350,66 @@ keycloak_cleanup_artifacts() {
 	done
 }
 
+# Is keycloak listening on TCP?
+keycloak_listening() {
+	local pid
+	for pid in $(ss -Hltnp 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do
+		grep -qs '/grommunio-keycloak\.service$' "/proc/${pid}/cgroup" && return 0
+	done
+	return 1
+}
+
+# Keycloak rebuilds its image on the first start after an update; stopping it
+# meanwhile breaks it. Wait until it listens (max 5 min).
+keycloak_wait_started() {
+	local i
+	command -v ss >/dev/null 2>&1 || return 0
+	for ((i = 0; i < 300; i++)); do
+		case "$(systemctl is-active grommunio-keycloak.service 2>/dev/null)" in
+			active|activating) ;;
+			*) return 0 ;;
+		esac
+		keycloak_listening && return 0
+		[ "${i}" -eq 0 ] && echo -ne "\n${BLUE}▶${TXTRST} Waiting for grommunio-keycloak to finish starting"
+		sleep 1
+	done
+	return 1
+}
+
+# Restart $1 (reason $2); keycloak only once it is up.
+restart_service() {
+	if [[ "$1" == grommunio-keycloak* ]] && ! keycloak_wait_started; then
+		echo -e "\n${YELLOW}▶ Warning:${TXTRST} $1 is still starting, not restarted."
+		return 1
+	fi
+	echo -ne "\n## Restarting service $1 after $2: "
+	systemctl restart "$1"
+	echo -ne "... done"
+}
+
+# Image left incomplete by an interrupted rebuild: reinstall the package.
+keycloak_repair_image() {
+	local q=/opt/grommunio-keycloak/lib/quarkus
+	[ -d "${q}" ] && [ ! -e "${q}/quarkus-application.dat" ] || return 0
+	# Also absent during a rebuild.
+	case "$(systemctl is-active grommunio-keycloak.service 2>/dev/null)" in
+		active|activating) return 0 ;;
+	esac
+	echo -e "\n${BLUE}▶${TXTRST} Reinstalling grommunio-keycloak (incomplete image)"
+	case "${PKG_MANAGER}" in
+		zypper) zypper -n in -f grommunio-keycloak ;;
+		apt) apt-get install -y --reinstall grommunio-keycloak ;;
+		yum) yum reinstall -y grommunio-keycloak ;;
+	esac
+	if [ ! -e "${q}/quarkus-application.dat" ]; then
+		echo -e "\n${RED}▶ Warning:${TXTRST} grommunio-keycloak image not restored, reinstall the package."
+		return 1
+	fi
+	if [[ "$(systemctl is-enabled grommunio-keycloak.service 2>/dev/null)" == "enabled" ]]; then
+		systemctl restart grommunio-keycloak.service
+	fi
+}
+
 # Leap 16.0 ships only /usr/bin/certbot-3.XY; grommunio-certbot-renew needs certbot.
 ensure_certbot_link() {
 	local cand
@@ -546,9 +607,7 @@ gromox_pkg_version() {
 restart_gromox_consumers() {
 	local svc
 	while read -r svc _; do
-		echo -ne "\n## Restarting service ${svc} after gromox update: "
-		systemctl restart "${svc}"
-		echo -ne "... done"
+		restart_service "${svc}" "gromox update"
 	done < <(systemctl list-units --type=service --state=active --no-legend --plain \
 		saslauthd.service postfix.service 'php*-fpm.service' grommunio-keycloak.service)
 }
@@ -749,6 +808,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 			reset_grommunio_web_index
 		fi
 	fi
+	keycloak_repair_image
 	ensure_mysql_max_connections
 	if [[ "$(/usr/sbin/gromox-dbop -U | wc -l)" != "1" ]]; then
 		systemctl try-restart gromox-http gromox-istore gromox-zcore grommunio-admin-api
@@ -783,9 +843,7 @@ if [ "${PKG_MANAGER}" == "zypper" ] || [ "${PKG_MANAGER}" == "apt" ]; then
 	else
 		if [ "${PKG_MANAGER}" == "zypper" ]; then
 			zypper ps -sss | while read -r SERVICE; do
-			echo -ne "\n## Restarting service ${SERVICE} after update: "
-			systemctl restart "${SERVICE}"
-			echo -ne "... done"
+			restart_service "${SERVICE}" "update"
 		done
 		if [[ $(zypper ps -sss | wc -l) -gt 0 ]]; then
 			if [[ ${NOREBOOT} -eq 1 ]] || [[ ${OPERATION} == "check" ]]; then
