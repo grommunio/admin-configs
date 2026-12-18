@@ -395,6 +395,24 @@ reset_grommunio_web_index() {
 	fi
 }
 
+# grommunio-web 5.3 no longer reads the grommunio-index indexes; stop the
+# timer and drop them.
+retire_grommunio_index() {
+	local idx=/var/lib/grommunio-web/sqlite-index core=/usr/share/grommunio-web/server/includes/core
+	# No grommunio-web, or < 5.3 which still reads them.
+	[ -d "${core}" ] && [ ! -e "${core}/class.indexsqlite.php" ] || return 0
+	if [[ "$(systemctl is-enabled grommunio-index.timer 2>/dev/null)" == "enabled" ]] || \
+		[[ "$(systemctl is-active grommunio-index.timer 2>/dev/null)" == "active" ]]; then
+		echo -e "\n${BLUE}▶${TXTRST} Disabling grommunio-index (replaced by the gromox full-text index)"
+		systemctl disable --now grommunio-index.timer >/dev/null 2>&1
+	fi
+	systemctl stop grommunio-index.service >/dev/null 2>&1
+	if [ -n "$(find "${idx}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+		echo -e "\n${BLUE}▶${TXTRST} Removing old search indexes in ${idx}"
+		find "${idx}" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+	fi
+}
+
 # gromox.cfg:istore_standalone flag $1 (0x1) set (default 3)?
 gromox_istore_standalone() {
 	local v="" mask="${1:-1}"
@@ -741,6 +759,7 @@ if [[ ${OPERATION} == "update" ]] || [[ ${OPERATION} == "upgrade" ]]; then
 	if ensure_gromox_istore; then
 		upgrade_store_schemas
 	fi
+	retire_grommunio_index
 	if [[ "$(systemctl is-active postfix)" != "active" ]]; then
 		postconf -e smtpd_discard_ehlo_keywords=chunking
 	fi
